@@ -1,5 +1,12 @@
 # gcti-camera
 
+> [!IMPORTANT]
+> **LLM-assisted project:** This package, its documentation, and the
+> bring-up notes were developed with the assistance of an LLM-based coding
+> agent (OpenCode / DeepSeek V4.1 Flash), under human direction, hardware
+> testing, and validation. Review and test the code on your own hardware
+> before relying on it.
+
 Linux kernel support for the GalaxyCore GC5035 camera on the CHUWI Hi10 Max
 (Intel Alder Lake-N, IPU6-v3, ACPI HID `GCTI5035`) using a portable
 DKMS/Makefile package.

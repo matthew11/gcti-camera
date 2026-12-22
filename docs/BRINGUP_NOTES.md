@@ -1,5 +1,10 @@
 # Camera bring-up notes — CHUWI Hi10 Max (Intel IPU6 + GC5035)
 
+> [!NOTE]
+> This document and the accompanying code were produced with the assistance
+> of an LLM-based coding agent (OpenCode / DeepSeek V4.1 Flash), under human
+> direction and hardware validation.
+
 This document records the full investigation, root causes, changes, verification
 and current state of getting the GC5035 camera working on this tablet under
 Linux. It is the design and bring-up reference for the portable,
