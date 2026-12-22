@@ -1,0 +1,538 @@
+--- a/drivers/media/i2c/gc5035.c
++++ b/drivers/media/i2c/gc5035.c
+@@ -140,22 +140,19 @@
+ #define GC5035_DD_DELAY_US				(10 * 1000)
+ #define GC5035_DD_TIMEOUT_US				(100 * 1000)
+ 
+-/* The clock source index in INT3472 CLDB */
+-#define INT3472_CLDB_CLKSRC_INDEX 	14
++/* The clock source index in INT3472 CLDB (legacy Intel INT3472 path) */
++#define INT3472_CLDB_CLKSRC_INDEX			14
+ 
+ /*
+  * 82c0d13a-78c5-4244-9bb1-eb8b539a8d11
+- * This _DSM GUID calls CLKC and CLKF.
++ * Legacy Intel INT3472 _DSM GUID calling ICLK.CLKC/CLKF.
+  */
+ static const guid_t clock_ctrl_guid =
+ 	GUID_INIT(0x82c0d13a, 0x78c5, 0x4244,
+ 		  0x9b, 0xb1, 0xeb, 0x8b, 0x53, 0x9a, 0x8d, 0x11);
+ 
+-static const char * const gc5035_supplies[] = {
+-	/*
+-	 * Requested separately due to power sequencing needs:
+-	 * "iovdd",	 * Power supply for I/O circuits *
+-	 */
++static const char * const gc5035_legacy_supply_names[] = {
++	"iovdd",	/* I/O power */
+ 	"dvdd12",	/* Digital core power */
+ 	"avdd21",	/* Analog power */
+ };
+@@ -191,30 +188,26 @@
+ 	size_t num_regs;
+ };
+ 
+-
+-struct gc5035_power_ctrl {
+-	/* Control Logic ACPI device */
++struct gc5035_legacy_power {
++	/* Control logic ACPI device (patched Intel INT3472 path) */
+ 	struct acpi_device *ctrl_logic;
+-	/* GPIO for reset */
+-	struct gpio_desc *reset_gpio;
+ 	/* GPIO for power enable */
+ 	struct gpio_desc *pwren_gpio;
+ 	/* GPIO for privacy LED */
+ 	struct gpio_desc *pled_gpio;
+-
+-	int status;
+-	/* Clock source index */
++	/* Clock source index from CLDB */
+ 	u8 clk_source_index;
+ };
+ 
+ struct gc5035 {
+ 	struct i2c_client *client;
+ 	struct clk *mclk;
+-	unsigned long mclk_rate;
+-	//struct gpio_desc *resetb_gpio;
+-	///struct gpio_desc *pwdn_gpio;
+-	struct regulator *iovdd_supply;
+-	struct regulator_bulk_data supplies[ARRAY_SIZE(gc5035_supplies)];
++	struct regulator *avdd_supply;
++	struct regulator *legacy_supplies[ARRAY_SIZE(gc5035_legacy_supply_names)];
++	struct gpio_desc *reset_gpio;
++	struct gc5035_legacy_power legacy;
++	bool legacy_power_mode;
++	bool powered;
+ 
+ 	struct v4l2_subdev subdev;
+ 	struct media_pad pad;
+@@ -234,7 +227,6 @@
+ 	 * and start streaming.
+ 	 */
+ 	struct mutex mutex;
+-	struct gc5035_power_ctrl power;
+ 	bool streaming;
+ 	const struct gc5035_mode *cur_mode;
+ };
+@@ -962,143 +954,227 @@
+ 	return pixel_rate;
+ }
+ 
+-static struct gpio_desc* gc5035_get_gpio(struct gc5035 *gc5035,
+-					  const char* name)
++static struct regulator *gc5035_get_optional_regulator(struct device *dev,
++						       const char *name)
+ {
+-	struct device *dev = &gc5035->client->dev;
+-	struct gpio_desc* gpio;
+-	int ret;
++	struct regulator *reg = devm_regulator_get_optional(dev, name);
+ 
+-	gpio = devm_gpiod_get(dev, name, GPIOD_OUT_HIGH);
+-	ret = PTR_ERR_OR_ZERO(gpio);
+-	if (ret < 0) {
+-		gpio = NULL;
+-		dev_warn(dev, "failed to get %s gpio: %d\n", name, ret);
++	if (IS_ERR(reg)) {
++		if (PTR_ERR(reg) == -ENODEV)
++			return NULL;
++		return reg;
+ 	}
+ 
+-	return gpio;
++	return reg;
+ }
+ 
+-static void gc5035_init_power_ctrl(struct gc5035 *gc5035)
++static void gc5035_legacy_clock_set(struct gc5035 *gc5035, int on)
+ {
+-	struct gc5035_power_ctrl* power = &gc5035->power;
+-	acpi_handle handle = ACPI_HANDLE(&gc5035->client->dev);
+-	struct acpi_handle_list dep_devices;
+-	acpi_status status;
+-	int i = 0;
++	u8 clock_args[] = { gc5035->legacy.clk_source_index, on ? 1 : 0, 0x01 };
++	union acpi_object clock_ctrl_args = {
++		.buffer = {
++			.type = ACPI_TYPE_BUFFER,
++			.length = sizeof(clock_args),
++			.pointer = clock_args,
++		},
++	};
++
++	if (!gc5035->legacy.ctrl_logic)
++		return;
++
++	acpi_evaluate_dsm(gc5035->legacy.ctrl_logic->handle,
++			  &clock_ctrl_guid, 0x00, 0x01, &clock_ctrl_args);
++}
++
++static void gc5035_init_legacy_power_ctrl(struct gc5035 *gc5035)
++{
++	struct device *dev = &gc5035->client->dev;
++	acpi_handle handle = ACPI_HANDLE(dev);
++	struct acpi_handle_list dep_devices = {};
+ 	struct acpi_buffer buffer = { ACPI_ALLOCATE_BUFFER, NULL };
+ 	union acpi_object *obj;
++	int i;
+ 
+-	power->ctrl_logic = NULL;
+-	if (!acpi_has_method(handle, "_DEP"))
++	if (!handle || !acpi_has_method(handle, "_DEP"))
+ 		return;
+ 
+-	/* Call _DEP method of OV13B */
+-	status = acpi_evaluate_reference(handle, "_DEP", NULL, &dep_devices);
+-	if (ACPI_FAILURE(status)) {
+-		acpi_handle_debug(handle, "Failed to evaluate _DEP.\n");
++	/* Note: acpi_evaluate_reference() returns bool (true = success). */
++	if (!acpi_evaluate_reference(handle, "_DEP", NULL, &dep_devices)) {
++		dev_dbg(dev, "failed to evaluate _DEP\n");
+ 		return;
+ 	}
+ 
+-	/* Find INT3472 in _DEP */
+ 	for (i = 0; i < dep_devices.count; i++) {
+-		struct acpi_device *dep_device = NULL;
+-		const char* dep_hid = NULL;
++		struct acpi_device *dep;
++		const char *hid;
+ 
+-		if (dep_devices.handles[i]) {
+-		#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 17, 0)
+-			acpi_bus_get_device(dep_devices.handles[i], &dep_device);
+-		#else
+-			dep_device = acpi_fetch_acpi_dev(dep_devices.handles[i]);
+-		#endif
+-		}
+-		if (dep_device)
+-			dep_hid = acpi_device_hid(dep_device);
+-		if (dep_hid && strcmp("INT3472", dep_hid) == 0) {
+-			power->ctrl_logic = dep_device;
++		if (!dep_devices.handles[i])
++			continue;
++		dep = acpi_fetch_acpi_dev(dep_devices.handles[i]);
++		if (!dep)
++			continue;
++		hid = acpi_device_hid(dep);
++		if (hid && !strcmp(hid, "INT3472")) {
++			gc5035->legacy.ctrl_logic = dep;
+ 			break;
+ 		}
+ 	}
++	kfree(dep_devices.handles);
+ 
+-	/* If we got INT3472 acpi device, read which clock source we'll use */
+-	if (power->ctrl_logic == NULL)
++	if (!gc5035->legacy.ctrl_logic)
+ 		return;
+-	status = acpi_evaluate_object(power->ctrl_logic->handle,
+-				      "CLDB", NULL, &buffer);
+-	if (ACPI_FAILURE(status)) {
+-		dev_warn(&gc5035->client->dev, "Read INT3472 CLDB failed");
++
++	if (ACPI_FAILURE(acpi_evaluate_object(gc5035->legacy.ctrl_logic->handle,
++					     "CLDB", NULL, &buffer))) {
++		dev_dbg(dev, "failed to read INT3472 CLDB\n");
+ 		return;
+ 	}
+ 
+ 	obj = buffer.pointer;
+-	if (!obj)
+-		dev_warn(&gc5035->client->dev, "INT3472 CLDB return NULL");
+-	if (obj->type != ACPI_TYPE_BUFFER) {
+-		acpi_handle_err(power->ctrl_logic->handle,
+-				"CLDB object is not an ACPI buffer\n");
+-		kfree(obj);
+-		return;
+-	}
+-	if (obj->buffer.length < INT3472_CLDB_CLKSRC_INDEX + 1) {
+-		acpi_handle_err(power->ctrl_logic->handle,
+-				"The CLDB buffer size is wrong\n");
+-		kfree(obj);
++	if (!obj || obj->type != ACPI_TYPE_BUFFER ||
++	    obj->buffer.length <= INT3472_CLDB_CLKSRC_INDEX) {
++		dev_dbg(dev, "invalid INT3472 CLDB buffer\n");
++		kfree(buffer.pointer);
+ 		return;
+ 	}
+ 
+-	/* Get the clock source index */
+-	gc5035->power.clk_source_index =
++	gc5035->legacy.clk_source_index =
+ 		obj->buffer.pointer[INT3472_CLDB_CLKSRC_INDEX];
+-	kfree(obj);
++	kfree(buffer.pointer);
+ 
+-	/* Get gpios mapped by INT3472 driver */
+-	power->reset_gpio = gc5035_get_gpio(gc5035, "reset");
+-	power->pwren_gpio = gc5035_get_gpio(gc5035, "pwren");
+-	power->pled_gpio = gc5035_get_gpio(gc5035, "pled");
+-	power->status = 0;
++	gc5035->legacy.pwren_gpio =
++		devm_gpiod_get_optional(dev, "pwren", GPIOD_OUT_HIGH);
++	if (IS_ERR(gc5035->legacy.pwren_gpio)) {
++		dev_warn(dev, "failed to get pwren gpio: %ld\n",
++			 PTR_ERR(gc5035->legacy.pwren_gpio));
++		gc5035->legacy.pwren_gpio = NULL;
++	}
++
++	gc5035->legacy.pled_gpio =
++		devm_gpiod_get_optional(dev, "pled", GPIOD_OUT_HIGH);
++	if (IS_ERR(gc5035->legacy.pled_gpio)) {
++		dev_warn(dev, "failed to get pled gpio: %ld\n",
++			 PTR_ERR(gc5035->legacy.pled_gpio));
++		gc5035->legacy.pled_gpio = NULL;
++	}
+ }
+ 
+-static void gc5035_set_power(struct gc5035 *gc5035, int on)
++static int gc5035_power_on(struct gc5035 *gc5035)
+ {
+-	struct gc5035_power_ctrl* power = &gc5035->power;
++	struct device *dev = &gc5035->client->dev;
++	int ret, i;
+ 
+-	on = (on ? 1 : 0);
+-	if (on == power->status)
++	if (gc5035->powered)
++		return 0;
++
++	if (gc5035->legacy_power_mode) {
++		/* Preserve the legacy Intel INT3472 polarity/sequence. */
++		if (gc5035->reset_gpio) {
++			gpiod_set_value_cansleep(gc5035->reset_gpio, 0);
++			msleep(5);
++		}
++	} else if (gc5035->reset_gpio) {
++		/* Mainline INT3472 maps reset as active-low: 1 = asserted. */
++		gpiod_set_value_cansleep(gc5035->reset_gpio, 1);
++	}
++
++	if (gc5035->avdd_supply) {
++		ret = regulator_enable(gc5035->avdd_supply);
++		if (ret) {
++			dev_err(dev, "failed to enable avdd regulator: %d\n", ret);
++			return ret;
++		}
++	}
++
++	for (i = 0; i < ARRAY_SIZE(gc5035->legacy_supplies); i++) {
++		if (!gc5035->legacy_supplies[i])
++			continue;
++		ret = regulator_enable(gc5035->legacy_supplies[i]);
++		if (ret) {
++			dev_err(dev, "failed to enable %s regulator: %d\n",
++				gc5035_legacy_supply_names[i], ret);
++			goto err_regulators;
++		}
++	}
++
++	if (gc5035->legacy.pwren_gpio)
++		gpiod_set_value_cansleep(gc5035->legacy.pwren_gpio, 1);
++
++	usleep_range(1000, 2000);
++
++	if (gc5035->mclk) {
++		ret = clk_prepare_enable(gc5035->mclk);
++		if (ret) {
++			dev_err(dev, "failed to enable mclk: %d\n", ret);
++			goto err_regulators;
++		}
++	} else if (gc5035->legacy.ctrl_logic) {
++		gc5035_legacy_clock_set(gc5035, 1);
++	}
++
++	usleep_range(1000, 2000);
++
++	if (gc5035->legacy.pled_gpio)
++		gpiod_set_value_cansleep(gc5035->legacy.pled_gpio, 1);
++
++	if (gc5035->reset_gpio) {
++		if (gc5035->legacy_power_mode)
++			gpiod_set_value_cansleep(gc5035->reset_gpio, 1);
++		else
++			gpiod_set_value_cansleep(gc5035->reset_gpio, 0);
++	}
++
++	msleep(5);
++	gc5035->powered = true;
++
++	return 0;
++
++err_regulators:
++	if (gc5035->legacy.pwren_gpio)
++		gpiod_set_value_cansleep(gc5035->legacy.pwren_gpio, 0);
++	for (i = ARRAY_SIZE(gc5035->legacy_supplies) - 1; i >= 0; i--) {
++		if (gc5035->legacy_supplies[i])
++			regulator_disable(gc5035->legacy_supplies[i]);
++	}
++	if (gc5035->avdd_supply)
++		regulator_disable(gc5035->avdd_supply);
++	return ret;
++}
++
++static void gc5035_power_off(struct gc5035 *gc5035)
++{
++	int i;
++
++	if (!gc5035->powered)
+ 		return;
+ 
+-	/* First, set reset pin as low */
+-	if (power->reset_gpio) {
+-		gpiod_set_value_cansleep(power->reset_gpio, 0);
+-		msleep(5);
+-	}
+-
+-	/* Use _DSM of INT3472 to enable clock */
+-	if (power->ctrl_logic) {
+-		u8 clock_args[] = { power->clk_source_index, on, 0x01,};
+-		union acpi_object clock_ctrl_args = {
+-			.buffer = {
+-				.type = ACPI_TYPE_BUFFER,
+-				.length = 3,
+-				.pointer = clock_args,
+-			},
+-		};
+-		acpi_evaluate_dsm(power->ctrl_logic->handle,
+-				  &clock_ctrl_guid, 0x00, 0x01,
+-				  &clock_ctrl_args);
+-	}
+-
+-	/* Set power pin and privacy LED pin */
+-	if (power->pwren_gpio)
+-		gpiod_set_value_cansleep(power->pwren_gpio, on);
+-	if (power->pled_gpio)
+-		gpiod_set_value_cansleep(power->pled_gpio, on);
+-
+-	/* If we need to power on, set reset pin to high at last */
+-	if (on && power->reset_gpio) {
+-		gpiod_set_value_cansleep(power->reset_gpio, 1);
+-		msleep(5);
++	if (gc5035->legacy_power_mode) {
++		if (gc5035->reset_gpio) {
++			gpiod_set_value_cansleep(gc5035->reset_gpio, 0);
++			msleep(5);
++		}
++	} else if (gc5035->reset_gpio) {
++		gpiod_set_value_cansleep(gc5035->reset_gpio, 1);
+ 	}
+-	power->status = on;
++
++	if (gc5035->legacy.pled_gpio)
++		gpiod_set_value_cansleep(gc5035->legacy.pled_gpio, 0);
++	if (gc5035->legacy.pwren_gpio)
++		gpiod_set_value_cansleep(gc5035->legacy.pwren_gpio, 0);
++
++	if (gc5035->mclk)
++		clk_disable_unprepare(gc5035->mclk);
++	else if (gc5035->legacy.ctrl_logic)
++		gc5035_legacy_clock_set(gc5035, 0);
++
++	for (i = ARRAY_SIZE(gc5035->legacy_supplies) - 1; i >= 0; i--) {
++		if (gc5035->legacy_supplies[i])
++			regulator_disable(gc5035->legacy_supplies[i]);
++	}
++	if (gc5035->avdd_supply)
++		regulator_disable(gc5035->avdd_supply);
++
++	gc5035->powered = false;
+ }
+ 
+ static int gc5035_write_reg(struct gc5035 *gc5035, u8 reg, u8 val)
+@@ -1579,7 +1655,9 @@
+ {
+ 	int ret;
+ 
+-	gc5035_set_power(gc5035, 1);
++	ret = gc5035_power_on(gc5035);
++	if (ret)
++		return ret;
+ 
+ 	ret = gc5035_write_array(gc5035, gc5035_global_regs,
+ 				 ARRAY_SIZE(gc5035_global_regs));
+@@ -1620,7 +1698,7 @@
+ 	if(gc5035_write_reg(gc5035, GC5035_REG_CTRL_MODE,
+ 				GC5035_MODE_SW_STANDBY))
+ 		dev_err(&client->dev, "failed to stop streaming");
+-	gc5035_set_power(gc5035, 0);
++	gc5035_power_off(gc5035);
+ }
+ 
+ static int gc5035_s_stream(struct v4l2_subdev *sd, int on)
+@@ -2072,38 +2150,59 @@
+ 	struct gc5035 *gc5035;
+ 	struct v4l2_subdev *sd;
+ 	int ret, i;
+-	u32 freq = 192000000UL;
+ 
+ 	gc5035 = devm_kzalloc(dev, sizeof(*gc5035), GFP_KERNEL);
+ 	if (!gc5035)
+ 		return -ENOMEM;
+ 
+ 	gc5035->client = client;
+-	gc5035_init_power_ctrl(gc5035);
+-	gc5035_set_power(gc5035, 1);
+-	
+ 	gc5035->cur_mode = &gc5035_modes[0];
+ 
+-	ret = clk_set_rate(gc5035->mclk, freq);
+-	if (ret < 0)
+-		return dev_err_probe(dev, ret, "Failed to set mclk rate\n");
+-	gc5035->mclk_rate = clk_get_rate(gc5035->mclk);
+-	if (gc5035->mclk_rate != freq)
+-		dev_warn(dev, "mclk rate set to %lu instead of requested %u\n",
+-			 gc5035->mclk_rate, freq);
+-	gc5035->iovdd_supply = devm_regulator_get(dev, "iovdd");
+-	if (IS_ERR(gc5035->iovdd_supply))
+-		return dev_err_probe(dev, PTR_ERR(gc5035->iovdd_supply),
+-				     "Failed to get iovdd regulator\n");
+-
+-	for (i = 0; i < ARRAY_SIZE(gc5035_supplies); i++)
+-		gc5035->supplies[i].supply = gc5035_supplies[i];
+-	ret = devm_regulator_bulk_get(&gc5035->client->dev,
+-				       ARRAY_SIZE(gc5035_supplies),
+-				       gc5035->supplies);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "Failed to get regulators\n");
+-    
++	gc5035->avdd_supply = gc5035_get_optional_regulator(dev, "avdd");
++	if (IS_ERR(gc5035->avdd_supply))
++		return dev_err_probe(dev, PTR_ERR(gc5035->avdd_supply),
++				     "Failed to get avdd regulator\n");
++
++	for (i = 0; i < ARRAY_SIZE(gc5035->legacy_supplies); i++) {
++		gc5035->legacy_supplies[i] =
++			gc5035_get_optional_regulator(dev,
++						      gc5035_legacy_supply_names[i]);
++		if (IS_ERR(gc5035->legacy_supplies[i]))
++			return dev_err_probe(dev, PTR_ERR(gc5035->legacy_supplies[i]),
++					     "Failed to get %s regulator\n",
++					     gc5035_legacy_supply_names[i]);
++	}
++
++	gc5035->mclk = devm_clk_get_optional(dev, NULL);
++	if (IS_ERR(gc5035->mclk))
++		return dev_err_probe(dev, PTR_ERR(gc5035->mclk),
++				     "Failed to get mclk\n");
++
++	gc5035->reset_gpio = devm_gpiod_get_optional(dev, "reset",
++						     GPIOD_OUT_LOW);
++	if (IS_ERR(gc5035->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(gc5035->reset_gpio),
++				     "Failed to get reset gpio\n");
++
++	/*
++	 * Mainline INT3472 exposes a regulator named "avdd" for the sensor.
++	 * On older platforms using Intel's patched INT3472, fall back to the
++	 * legacy _DEP/CLDB/_DSM + pwren/pled GPIO power control.
++	 */
++	gc5035->legacy_power_mode = !gc5035->avdd_supply;
++	if (gc5035->legacy_power_mode)
++		gc5035_init_legacy_power_ctrl(gc5035);
++
++	if (gc5035->avdd_supply)
++		dev_info(dev, "using mainline INT3472 resources%s\n",
++			 gc5035->mclk ? " (avdd + mclk)" : " (avdd)");
++	else
++		dev_info(dev, "using legacy INT3472 resources\n");
++
++	if (gc5035->mclk)
++		dev_info(dev, "mclk rate is %lu Hz\n",
++			 clk_get_rate(gc5035->mclk));
++
+ 	mutex_init(&gc5035->mutex);
+ 	sd = &gc5035->subdev;
+ 	v4l2_i2c_subdev_init(sd, client, &gc5035_subdev_ops);
+@@ -2115,7 +2214,7 @@
+ 		dev_err_probe(dev, ret, "Failed to initialize controls\n");
+ 		goto err_destroy_mutex;
+ 	}
+-	ret = gc5035_runtime_resume(dev);
++	ret = gc5035_power_on(gc5035);
+ 	if (ret) {
+ 		dev_err_probe(dev, ret, "Failed to power on\n");
+ 		goto err_free_handler;
+@@ -2144,17 +2243,16 @@
+ 	pm_runtime_set_active(dev);
+ 	pm_runtime_enable(dev);
+ 	pm_runtime_idle(dev);
+-	gc5035_set_power(gc5035, 0);
++	gc5035_power_off(gc5035);
+ 
+ 	return 0;
+ 
+ err_clean_entity:
+ 	media_entity_cleanup(&sd->entity);
+ err_power_off:
+-	gc5035_runtime_suspend(dev);
++	gc5035_power_off(gc5035);
+ err_free_handler:
+ 	v4l2_ctrl_handler_free(&gc5035->ctrl_handler);
+-	gc5035_set_power(gc5035, 0);
+ err_destroy_mutex:
+ 	mutex_destroy(&gc5035->mutex);
+ 

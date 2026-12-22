@@ -1,0 +1,25 @@
+# Build outputs
+*.ko
+*.o
+*.mod
+*.mod.c
+*.cmd
+.*.cmd
+*.order
+module-common.o
+Module.symvers
+modules.order
+.tmp_versions/
+
+# Editor / OS
+*.swp
+*.swo
+*~
+.DS_Store
+.idea/
+.vscode/
+
+# Local artifacts
+*.log
+*.jpg
+*.png
