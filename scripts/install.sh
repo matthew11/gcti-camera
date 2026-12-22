@@ -9,7 +9,7 @@ KVER=$(uname -r)
 KDIR="/lib/modules/$KVER/build"
 MODDIR="/lib/modules/$KVER"
 PKG_NAME="gcti-camera"
-PKG_VERSION="1.0"
+PKG_VERSION="1.1"
 SRC_DIR="/usr/src/${PKG_NAME}-${PKG_VERSION}"
 CONF_DST="/etc/modprobe.d/gcti-camera.conf"
 
@@ -67,24 +67,58 @@ sign_module_file() {
     "$sf" sha512 "$1" "$2" "$modfile"
 }
 
+remove_existing_dkms() {
+    if command -v dkms >/dev/null 2>&1; then
+        dkms status 2>/dev/null |
+            awk -v pkg="$PKG_NAME" '
+                {
+                    line = $0
+                    sub(/^[ \t]+/, "", line)
+                    if (index(line, pkg "/") == 1) {
+                        v = substr(line, length(pkg) + 2)
+                        sub(/[:,].*$/, "", v)
+                        sub(/[ \t]+$/, "", v)
+                        if (v != "")
+                            print v
+                    }
+                }
+            ' | sort -u |
+            while IFS= read -r oldver; do
+                [ -n "$oldver" ] || continue
+                echo "Removing existing DKMS module ${PKG_NAME}/${oldver}"
+                dkms remove -m "$PKG_NAME" -v "$oldver" --all || true
+            done
+    fi
+    rm -rf "/var/lib/dkms/$PKG_NAME"
+    rm -rf /usr/src/"${PKG_NAME}"-*
+}
+
 install_direct() {
     echo "DKMS not found; doing a direct build/install."
+    remove_existing_dkms
     STAGE=$(mktemp -d)
     trap 'rm -rf "$STAGE"' EXIT
 
     make -C "$REPO_DIR" KDIR="$KDIR" modules
-    cp "$REPO_DIR/gc5035.ko" "$REPO_DIR/gcti_bridge.ko" "$STAGE/"
+    cp "$REPO_DIR/gc5035.ko" "$REPO_DIR/gc8034.ko" \
+       "$REPO_DIR/gcti_bridge.ko" "$STAGE/"
     sign_module_file "$STAGE/gc5035.ko"
+    sign_module_file "$STAGE/gc8034.ko"
     sign_module_file "$STAGE/gcti_bridge.ko"
 
+    rm -rf "$MODDIR/updates/gcti-camera"
     install -d "$MODDIR/updates/gcti-camera"
-    install -m 0644 "$STAGE/gc5035.ko" "$MODDIR/updates/gcti-camera/gc5035.ko"
+    install -m 0644 "$STAGE/gc5035.ko" \
+        "$MODDIR/updates/gcti-camera/gc5035.ko"
+    install -m 0644 "$STAGE/gc8034.ko" \
+        "$MODDIR/updates/gcti-camera/gc8034.ko"
     install -m 0644 "$STAGE/gcti_bridge.ko" \
         "$MODDIR/updates/gcti-camera/gcti_bridge.ko"
 }
 
 install_dkms() {
     echo "Installing via DKMS."
+    remove_existing_dkms
     rm -rf "$SRC_DIR"
     mkdir -p "$SRC_DIR/src"
     cp "$REPO_DIR/Makefile" "$REPO_DIR/dkms.conf" "$SRC_DIR/"
@@ -117,6 +151,7 @@ depmod -a "$KVER"
 
 echo "Resolved module paths:"
 echo "  gc5035:      $(modinfo -n gc5035 2>/dev/null || echo '<not found>')"
+echo "  gc8034:      $(modinfo -n gc8034 2>/dev/null || echo '<not found>')"
 echo "  gcti_bridge: $(modinfo -n gcti_bridge 2>/dev/null || echo '<not found>')"
 echo "  ipu_bridge:  $(modinfo -n ipu_bridge 2>/dev/null || echo '<not found>')"
 
@@ -134,10 +169,10 @@ if id -u "${SUDO_USER:-}" >/dev/null 2>&1; then
 fi
 
 echo
-echo "Installation done. A REBOOT is required so gcti_bridge loads before intel_ipu6/gc5035."
+echo "Installation done. A REBOOT is required so gcti_bridge loads before intel_ipu6/gc5035/gc8034."
 echo "After reboot verify with:"
 echo "  sh $REPO_DIR/scripts/verify.sh --capture"
 echo "or manually:"
-echo "  lsmod | grep -E 'gcti_bridge|gc5035|ipu_bridge'"
-echo "  journalctl -k -b | grep -E 'gcti_bridge|gc5035'"
-echo "  wpctl status   # should show gc5035 [libcamera]"
+echo "  lsmod | grep -E 'gcti_bridge|gc5035|gc8034|ipu_bridge'"
+echo "  journalctl -k -b | grep -E 'gcti_bridge|gc5035|gc8034'"
+echo "  wpctl status   # should show gc5035 and gc8034 [libcamera]"

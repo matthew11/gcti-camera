@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0
-# Distro-independent out-of-tree build for the GC5035 / CHUWI Hi10 Max camera fix.
+# Distro-independent out-of-tree build for the GC5035 / GC8034 / CHUWI Hi10 Max
+# camera support package.
 #
 # Usage:
 #   make KDIR=/lib/modules/$(uname -r)/build
@@ -12,6 +13,9 @@ PWD := $(shell pwd)
 
 obj-m += gc5035.o
 gc5035-y := src/gc5035.o
+
+obj-m += gc8034.o
+gc8034-y := src/gc8034.o
 
 obj-m += gcti_bridge.o
 gcti_bridge-y := src/gcti_bridge.o

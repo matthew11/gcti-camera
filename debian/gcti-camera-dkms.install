@@ -1,6 +1,6 @@
-Makefile usr/src/gcti-camera-1.0
-dkms.conf usr/src/gcti-camera-1.0
-src usr/src/gcti-camera-1.0
-LICENSE usr/src/gcti-camera-1.0
-README.md usr/src/gcti-camera-1.0
+Makefile usr/src/gcti-camera-1.1
+dkms.conf usr/src/gcti-camera-1.1
+src usr/src/gcti-camera-1.1
+LICENSE usr/src/gcti-camera-1.1
+README.md usr/src/gcti-camera-1.1
 modprobe.d/gcti-camera.conf usr/lib/modprobe.d

@@ -7,23 +7,28 @@
 > testing, and validation. Review and test the code on your own hardware
 > before relying on it.
 
-Linux kernel support for the GalaxyCore GC5035 camera on the CHUWI Hi10 Max
-(Intel Alder Lake-N, IPU6-v3, ACPI HID `GCTI5035`) using a portable
-DKMS/Makefile package.
+Linux kernel support for the GalaxyCore GC5035 and GC8034 cameras on the
+CHUWI Hi10 Max (Intel Alder Lake-N, IPU6-v3, ACPI HIDs `GCTI5035` and
+`GCTI8034`) using a portable DKMS/Makefile package.
 
 The package is called `gcti-camera` because `GCTI` is the ACPI HID prefix of
 the GalaxyCore camera sensors on this platform family. The kernel modules
 provided by the package are:
 
 - `gc5035` — fixed GC5035 sensor driver;
+- `gc8034` — GC8034 sensor driver;
 - `gcti_bridge` — board-specific Intel IPU6 fwnode graph bridge.
 
 ## Status and scope
 
-- **Working:** GC5035 camera (`GCTI5035:00`, module ID `CJAK519`, I2C address
-  `0x3f`), 2560x1600 capture through libcamera and PipeWire.
-- **Not supported yet:** the second sensor (`GCTI8034`, GC8034). That is
-  explicitly out of scope for this first release.
+- **Working:** GC5035 front camera (`GCTI5035:00`, module ID `CJAK519`,
+  I2C address `0x3f`), 2560x1600 capture through libcamera and PipeWire.
+- **Working (added in 1.1):** GC8034 rear camera (`GCTI8034:00`, chip ID
+  `0x8044`, I2C address `0x37`, 4 CSI-2 lanes, 19.2 MHz MCLK, 268.8 MHz link
+  frequency), 3264x2448 capture. The driver is based on the Rockchip BSP
+  register tables and the upstream-targeted GC8034 driver by Nicola Fiorillo.
+  libcamera exposes it as "Internal back camera" with camera ID
+  `\_SB_.PC00.LNK0`; both cameras capture through `libcamerasrc` / PipeWire.
 - **Tested on:** CHUWI Hi10 Max, Ubuntu 26.04, kernel `7.0.0-48-generic`,
   Secure Boot enabled.
 - **Not supported:** VLC opening `/dev/video0` directly. `/dev/video0` is a raw
@@ -40,7 +45,7 @@ wrong return-value check for `acpi_evaluate_reference()`, left `mclk` NULL,
 requested non-existent regulator supplies and never enabled the real `avdd`
 supply.
 
-This package replaces that behavior with two modules:
+This package replaces that behavior with three modules:
 
 1. **`gc5035`** uses the mainline `INT3472` resources:
    - `avdd` regulator,
@@ -50,15 +55,34 @@ This package replaces that behavior with two modules:
    A legacy fallback path is kept for older Intel-patched `INT3472` style
    systems (`_DEP` + `CLDB` + `_DSM` clock + `pwren`/`pled` GPIOs and optional
    legacy supplies).
-2. **`gcti_bridge`** creates the software-node fwnode graph for the GC5035
-   endpoint (link frequency 438 MHz, parsed from ACPI `SSDB`) and attaches it
-   before `intel_ipu6` probes. It is DMI-gated to the CHUWI Hi10 Max; the
-   `force=1` module parameter allows experiments on other `GCTI5035` systems.
+2. **`gc8034`** uses the mainline `INT3472` resources and the ACPI-provided
+   fwnode endpoint:
+   - `avdd`/`dvdd`/`dovdd` regulators and the sensor clock,
+   - optional `reset` and `powerdown` GPIOs,
+   - 4-lane MIPI CSI-2, 268.8 MHz link frequency (`19.2 MHz × 14`),
+   - V4L2 CCI registers, analogue gain, exposure, vertical blanking and crop
+     controls, runtime PM and system suspend/resume handling.
+   The GC8034 has no public datasheet; its register sequences come from the
+   GPL-2.0 Rockchip BSP driver, with chip ID `0x8044` and a measured 24 fps at
+   19.2 MHz.
+3. **`gcti_bridge`** creates the software-node fwnode graphs for the active
+   board sensors and attaches them before `intel_ipu6` probes:
+   - `GCTI5035`: link frequency 438 MHz (2 lanes),
+   - `GCTI8034`: link frequency 268.8 MHz (4 lanes),
+   - lanes, port/link, clock speed, rotation and orientation are parsed
+     generically from each sensor's ACPI `SSDB`.
+   It is DMI-gated to the CHUWI Hi10 Max; the `force=1` module parameter
+   allows experiments on other `GCTI` systems.
 
 The in-tree `ipu-bridge` module is **not** replaced. `gcti_bridge` only uses
 its exported `ipu_bridge_parse_ssdb()` symbol. Creating the graph before
 `intel_ipu6` probes makes the in-tree `ipu_bridge_init()` see an existing graph
 and return early, which is why the mini bridge is scoped to this board.
+
+Newer mainline kernels (7.4+) already carry the `GCTI5035` and `GCTI8034`
+entries in `ipu-bridge`, but the GC8034 sensor driver is not yet in mainline.
+This package therefore still provides both sensor drivers and the bridge for
+kernels such as `7.0.0-48-generic`.
 
 ## Verified minimal dependency stack
 
@@ -68,7 +92,7 @@ required. The working setup is:
 | Layer | Provider |
 |---|---|
 | `intel-ipu6`, `intel-ipu6-isys`, `ipu-bridge` | base kernel modules (`linux-modules-<kver>`) |
-| `gc5035`, `gcti_bridge` | this package (`gcti-camera/1.0` via DKMS) |
+| `gc5035`, `gc8034`, `gcti_bridge` | this package (`gcti-camera/1.1` via DKMS) |
 | libcamera / PipeWire / WirePlumber | distro userspace packages |
 
 `intel-ipu6` depends on `ipu-bridge`, and `intel-ipu6-isys` depends on
@@ -85,7 +109,7 @@ required. The working setup is:
   ```sh
   sudo usermod -aG video "$USER"
   ```
-  Then log out/in or reboot. If the camera is missing after login, restarting
+  Then log out/in or reboot. If a camera is missing after login, restarting
   `systemctl --user restart wireplumber` re-enumerates libcamera.
 - Secure Boot: modules need a valid signature. DKMS signs with the enrolled
   local MOK on Debian/Ubuntu (`/var/lib/shim-signed/mok/MOK.{priv,der}`). The
@@ -96,21 +120,21 @@ required. The working setup is:
 
 ### Debian / Ubuntu `.deb` (convenience package)
 
-Each `v*` tag release builds `gcti-camera-dkms_1.0_all.deb` in a fresh
+Each `v*` tag release builds `gcti-camera-dkms_1.1_all.deb` in a fresh
 `debian:trixie-slim` container through GitHub Actions. The package is
 smoke-tested (install, verify files and DKMS registration, remove) in that
 container and attached to the GitHub Release together with `SHA256SUMS`.
 Download the `.deb` from the Releases page and install it with:
 
 ```sh
-sudo apt install ./gcti-camera-dkms_1.0_all.deb
+sudo apt install ./gcti-camera-dkms_1.1_all.deb
 sudo reboot
 ```
 
 The package installs the same DKMS source tree under
-`/usr/src/gcti-camera-1.0/` and the modprobe softdeps to
+`/usr/src/gcti-camera-1.1/` and the modprobe softdeps to
 `/usr/lib/modprobe.d/gcti-camera.conf`. Its post-install script registers
-`gcti-camera/1.0` with DKMS and, if kernel headers for the running kernel are
+`gcti-camera/1.1` with DKMS and, if kernel headers for the running kernel are
 present, builds and installs the modules immediately. Keep the kernel headers
 installed so DKMS can rebuild the modules automatically after kernel updates.
 If headers were missing during install, install them and run:
@@ -131,7 +155,7 @@ To build the `.deb` locally on Debian/Ubuntu:
 ```sh
 sudo apt install build-essential debhelper dpkg-dev
 dpkg-buildpackage -us -uc -b
-# resulting package: ../gcti-camera-dkms_1.0_all.deb
+# resulting package: ../gcti-camera-dkms_1.1_all.deb
 ```
 
 ### Script installer
@@ -142,40 +166,51 @@ sudo reboot
 ```
 
 The installer uses DKMS if available, otherwise performs a direct out-of-tree
-build, signs the modules when a MOK key is available, installs the modprobe
-softdeps to `/etc/modprobe.d/gcti-camera.conf` and runs `depmod`.
+build, signs the modules when a MOK key is available, removes older
+`gcti-camera` DKMS installations, installs the modprobe softdeps to
+`/etc/modprobe.d/gcti-camera.conf` and runs `depmod`.
 
-A reboot is required so `gcti_bridge` loads before `intel_ipu6` and `gc5035`.
+A reboot is required so `gcti_bridge` loads before `intel_ipu6`, `gc5035` and
+`gc8034`.
 
 ## Verification
 
 ```sh
 sh scripts/verify.sh
-sh scripts/verify.sh --capture   # also run a short libcamerasrc capture
+sh scripts/verify.sh --capture   # also run a short libcamerasrc capture per camera
 ```
 
-The script checks the module paths/load state, the `gc5035` subdevice, the
-PipeWire source and, with `--capture`, a short GStreamer capture.
+The script checks the module paths/load state, both sensor subdevices, the
+PipeWire sources and, with `--capture`, a short GStreamer capture from each
+camera.
 
 Manual checks:
 
 ```sh
 dkms status
-lsmod | grep -E 'gcti_bridge|gc5035|ipu_bridge|intel_ipu6'
+lsmod | grep -E 'gcti_bridge|gc5035|gc8034|ipu_bridge|intel_ipu6'
 modinfo -n gc5035
+modinfo -n gc8034
 modinfo -n gcti_bridge
-journalctl -k -b | grep -E 'gcti|gc5035'
-wpctl status   # Video -> Sources should show gc5035
+journalctl -k -b | grep -E 'gcti|gc5035|gc8034'
+wpctl status   # Video -> Sources should show gc5035 and gc8034
+cam -l         # GC5035 plus the rear camera (shown as "Internal back camera")
 ```
 
 Expected boot log:
 
 ```text
 gcti_bridge: attached GCTI5035:00 (link=2 lanes=2 mclk=19200000 rotation=0 orientation=0)
+gcti_bridge: attached GCTI8034:00 (link=1 lanes=4 mclk=19200000 rotation=0 orientation=1)
 gc5035 i2c-GCTI5035:00: using mainline INT3472 resources (avdd + mclk)
 gc5035 i2c-GCTI5035:00: mclk rate is 19200000 Hz
 intel-ipu6 0000:00:05.0: IPU6-v3[462e] hardware version 5
 ```
+
+The GC8034 driver does not print an informational line on successful probe;
+the `gcti_bridge: attached GCTI8034:00` line, the `gc8034` subdevice and
+successful capture are the indicators that it bound. libcamera displays the
+rear camera as "Internal back camera" with ID `\_SB_.PC00.LNK0`.
 
 ## Uninstall
 
@@ -198,6 +233,7 @@ graph.
 ├── dkms.conf
 ├── src/
 │   ├── gc5035.c
+│   ├── gc8034.c
 │   └── gcti_bridge.c
 ├── modprobe.d/
 │   └── gcti-camera.conf
@@ -207,7 +243,7 @@ graph.
 │   └── verify.sh
 ├── patches/
 │   ├── gc5035-standard-int3472-legacy-fallback.patch
-│   └── ipu-bridge-add-gcti5035.patch
+│   └── ipu-bridge-add-gcti-sensors.patch
 ├── debian/
 │   ├── control
 │   ├── changelog
@@ -233,15 +269,27 @@ also creates a GitHub Release with the `.deb` and its checksum.
 
 ## Known notes and limitations
 
-- The sensor clock is 19.2 MHz (`19200000` Hz) as reported by `SSDB`.
-  The driver's register tables were originally annotated for 24 MHz, but the
-  sensor ID, streaming and capture work at 19.2 MHz on this board.
-- libcamera 0.7 warns about missing GC5035 rectangle controls and has no
-  `gc5035.yaml` tuning file; capture works with the simple uncalibrated IPA.
+- Both sensors use the 19.2 MHz (`19200000` Hz) clock reported by `SSDB`.
+  The GC5035 register-table comments mention 24 MHz and the GC8034 Rockchip
+  tables were computed for 24 MHz, but both work at 19.2 MHz on this board
+  (GC8034: 268.8 MHz link frequency, 24 fps).
+- The GC8034 has no public datasheet or mainline driver yet. Its register
+  sequence is from the Rockchip BSP; the exposure/analogue-gain behaviour and
+  crop limits should be considered experimental until more hardware testing
+  is done.
+- libcamera has no `gc5035.yaml` or `gc8034.yaml` tuning file yet and may warn
+  about missing sensor rectangle controls; capture works with the simple
+  uncalibrated IPA. GC8034 image quality/colour tuning can be refined later.
+- The GC8034 VCM (`dw9714` at I2C address `0x0c`) is not automatically bound
+  by this package; autofocus is not enabled by default. Capture does not
+  require the VCM.
 - `gcti_bridge` is DMI-gated and intentionally board-scoped. Do not load it on
   unrelated systems unless testing with `force=1`.
 - Kernel updates require a rebuild through DKMS (handled by `install.sh` or
   the `gcti-camera-dkms` `.deb`, provided kernel headers are installed).
+  `src/gc8034.c` has a kernel-version guard for the V4L2 `get_selection()`
+  signature change in Linux 7.4; if a future kernel changes APIs again, the
+  driver may need a small compatibility update.
 
 ## License and credits
 
@@ -251,6 +299,12 @@ GPL-2.0. See `LICENSE`.
 `ipu6-drivers` project (copyright Bitland, Google and Intel; authors Liang
 Wang, Hao He, Xingyu Wu and Tomasz Figa), modified to use mainline `INT3472`
 resources and retain a legacy fallback.
+
+`src/gc8034.c` is based on the GC8034 driver by Nicola Fiorillo
+(https://github.com/nic-fio/chuwi-hi10x1-cameras, GPL-2.0), whose register
+tables come from the Rockchip BSP driver (copyright Fuzhou Rockchip
+Electronics Co., Ltd.). The source is imported with attribution and a small
+kernel-version compatibility guard for `get_selection()`.
 
 `src/gcti_bridge.c` is based on the software-node graph construction approach
 of the Linux kernel `drivers/media/pci/intel/ipu-bridge.c` (Dan Scally,

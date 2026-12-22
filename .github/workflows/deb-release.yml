@@ -38,20 +38,37 @@ jobs:
       - name: Lint .deb (informational)
         run: lintian --tag-display-limit 0 dist/gcti-camera-dkms_*.deb || true
 
-      - name: Smoke test .deb installation and removal
+      - name: Smoke test - install .deb
         run: |
           set -eux
           apt-get install -y --no-install-recommends ./dist/gcti-camera-dkms_*.deb
-          test -f /usr/src/gcti-camera-1.0/Makefile
-          test -f /usr/src/gcti-camera-1.0/dkms.conf
-          test -f /usr/src/gcti-camera-1.0/src/gc5035.c
-          test -f /usr/src/gcti-camera-1.0/src/gcti_bridge.c
+
+      - name: Smoke test - verify installation
+        run: |
+          set -eux
+          test -f /usr/src/gcti-camera-1.1/Makefile
+          test -f /usr/src/gcti-camera-1.1/dkms.conf
+          test -f /usr/src/gcti-camera-1.1/src/gc5035.c
+          test -f /usr/src/gcti-camera-1.1/src/gc8034.c
+          test -f /usr/src/gcti-camera-1.1/src/gcti_bridge.c
           test -f /usr/lib/modprobe.d/gcti-camera.conf
-          dkms status -m gcti-camera -v 1.0 | grep -q 'gcti-camera/1.0'
+          dkms status -m gcti-camera -v 1.1
+          dkms status -m gcti-camera -v 1.1 | grep -q 'gcti-camera/1.1'
+
+      - name: Smoke test - remove .deb
+        run: |
+          set -eux
           dpkg -r gcti-camera-dkms
-          test ! -e /usr/src/gcti-camera-1.0
+
+      - name: Smoke test - verify removal
+        run: |
+          set -eux
+          test ! -e /usr/src/gcti-camera-1.1
           test ! -e /usr/lib/modprobe.d/gcti-camera.conf
-          ! dkms status -m gcti-camera -v 1.0 2>/dev/null | grep -q 'gcti-camera/1.0'
+          if dkms status -m gcti-camera -v 1.1 2>/dev/null | grep -q 'gcti-camera/1.1'; then
+              dkms status -m gcti-camera -v 1.1
+              exit 1
+          fi
 
       - name: Upload .deb artifact
         uses: actions/upload-artifact@v4

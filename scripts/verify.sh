@@ -1,5 +1,5 @@
 #!/bin/sh
-# Read-only verification for the gcti-camera stack.
+# Read-only verification for the gcti-camera stack (GC5035 + GC8034).
 # Usage: sh scripts/verify.sh [--capture]
 set -u
 
@@ -13,6 +13,8 @@ fi
 
 KVER=$(uname -r)
 FAIL=0
+PKG_MODULES="gcti_bridge gc5035 gc8034"
+SENSORS="gc5035 gc8034"
 
 echo "== Kernel: $KVER =="
 
@@ -30,7 +32,7 @@ done
 
 echo
 echo "== gcti-camera modules =="
-for m in gcti_bridge gc5035; do
+for m in $PKG_MODULES; do
     p=$(modinfo -n "$m" 2>/dev/null || true)
     case "$p" in
         */updates/*) printf '  OK   %-16s %s\n' "$m" "$p" ;;
@@ -47,7 +49,7 @@ fi
 
 echo
 echo "== Loaded modules =="
-for m in gcti_bridge gc5035 ipu_bridge intel_ipu6 intel_ipu6_isys; do
+for m in gcti_bridge gc5035 gc8034 ipu_bridge intel_ipu6 intel_ipu6_isys; do
     if lsmod | awk '{print $1}' | grep -qx "$m"; then
         printf '  OK   %s loaded\n' "$m"
     else
@@ -57,25 +59,27 @@ for m in gcti_bridge gc5035 ipu_bridge intel_ipu6 intel_ipu6_isys; do
 done
 
 echo
-echo "== Sensor subdevice =="
-FOUND=0
-for f in /sys/class/video4linux/*/name; do
-    [ -r "$f" ] || continue
-    if grep -q 'gc5035' "$f"; then
-        echo "  OK   $(basename "$(dirname "$f")"): $(cat "$f")"
-        FOUND=1
+echo "== Sensor subdevices =="
+for sensor in $SENSORS; do
+    FOUND=0
+    for f in /sys/class/video4linux/*/name; do
+        [ -r "$f" ] || continue
+        if grep -q "$sensor" "$f"; then
+            echo "  OK   $sensor -> $(basename "$(dirname "$f")"): $(cat "$f")"
+            FOUND=1
+        fi
+    done
+    if [ "$FOUND" -eq 0 ]; then
+        echo "  FAIL no $sensor subdevice found under /sys/class/video4linux"
+        FAIL=1
     fi
 done
-if [ "$FOUND" -eq 0 ]; then
-    echo "  FAIL no gc5035 subdevice found under /sys/class/video4linux"
-    FAIL=1
-fi
 
 echo
 echo "== Recent kernel log =="
 if journalctl -k -b --no-pager >/dev/null 2>&1; then
     journalctl -k -b --no-pager 2>/dev/null |
-        grep -E 'gcti_bridge|gc5035|intel-ipu6|intel_ipu6' | tail -12 |
+        grep -E 'gcti_bridge|gc5035|gc8034|intel-ipu6|intel_ipu6' | tail -16 |
         sed 's/^/  /'
 else
     echo "  (journalctl -k not available)"
@@ -84,22 +88,53 @@ fi
 if command -v wpctl >/dev/null 2>&1; then
     echo
     echo "== PipeWire / WirePlumber =="
-    if wpctl status 2>/dev/null | grep -q 'gc5035'; then
-        echo "  OK   gc5035 visible in wpctl status"
-    else
-        echo "  WARN gc5035 not visible in wpctl status (session/WirePlumber?)"
-    fi
+    for sensor in $SENSORS; do
+        if wpctl status 2>/dev/null | grep -q "$sensor"; then
+            echo "  OK   $sensor visible in wpctl status"
+        else
+            echo "  WARN $sensor not visible in wpctl status (session/WirePlumber?)"
+        fi
+    done
 fi
 
 if [ "$DO_CAPTURE" -eq 1 ]; then
     echo
     echo "== libcamerasrc capture test =="
     if command -v gst-launch-1.0 >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
-        if timeout 8 gst-launch-1.0 -q libcamerasrc ! videoconvert ! fakesink num-buffers=5 >/dev/null 2>&1; then
-            echo "  OK   5 frames captured through libcamerasrc"
+        if command -v cam >/dev/null 2>&1; then
+            for sensor in $SENSORS; do
+                case "$sensor" in
+                    gc5035) hid=GCTI5035 ;;
+                    gc8034) hid=GCTI8034 ;;
+                    *) echo "  FAIL unknown sensor $sensor"; FAIL=1; continue ;;
+                esac
+                fwnode_path=$(cat "/sys/bus/i2c/devices/i2c-$hid:00/firmware_node/path" 2>/dev/null)
+                if [ -z "$fwnode_path" ]; then
+                    echo "  FAIL no ACPI path found for $sensor ($hid)"
+                    FAIL=1
+                    continue
+                fi
+                camera_line=$(cam -l 2>/dev/null | grep -F "($fwnode_path)" | head -n 1)
+                camera_id=$(printf '%s' "$camera_line" |
+                    sed -n 's/.*(\(.*\))/\1/p')
+                if [ -z "$camera_id" ]; then
+                    echo "  FAIL no libcamera camera ID found for $sensor ($fwnode_path)"
+                    FAIL=1
+                    continue
+                fi
+                # GStreamer's pipeline parser consumes one backslash level.
+                camera_arg=$(printf '%s' "$camera_id" | sed 's/\\/\\\\/g')
+                if timeout 8 gst-launch-1.0 -q libcamerasrc \
+                    "camera-name=$camera_arg" ! videoconvert ! fakesink \
+                    num-buffers=5 >/dev/null 2>&1; then
+                    echo "  OK   5 frames captured from $sensor through libcamerasrc"
+                else
+                    echo "  FAIL libcamerasrc capture failed for $sensor"
+                    FAIL=1
+                fi
+            done
         else
-            echo "  FAIL libcamerasrc capture failed"
-            FAIL=1
+            echo "  WARN cam (libcamera-tools) not installed; skipping per-camera capture"
         fi
     else
         echo "  WARN gst-launch-1.0 or timeout not installed; skipping capture"

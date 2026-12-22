@@ -12,7 +12,7 @@ Architecture: all
 Depends: dkms (>= 2.8.4), make, gcc, ${misc:Depends}
 Recommends: linux-headers-generic | linux-headers-amd64 | linux-headers
 Suggests: gstreamer1.0-tools, libcamera-tools
-Description: GalaxyCore GC5035 camera support for CHUWI Hi10 Max (Intel IPU6)
+Description: GalaxyCore GC5035 and GC8034 camera support for CHUWI Hi10 Max
  DKMS kernel modules adding mainline INT3472 support for the GalaxyCore GC5035
- camera sensor and a board-specific Intel IPU6 fwnode graph bridge for the
- CHUWI Hi10 Max.
+ and GC8034 camera sensors and a board-specific Intel IPU6 fwnode graph bridge
+ for the CHUWI Hi10 Max.

@@ -5,5 +5,22 @@ Source: https://github.com/matthew11/gcti-camera
 Files: *
 Copyright: 2026 gcti-camera contributors
 License: GPL-2
+
+Files: src/gc5035.c
+Copyright: 2020 Bitland Inc.
+ 2020 Google LLC
+ 2022 Intel Corporation
+License: GPL-2
+
+Files: src/gc8034.c
+Copyright: 2017 Fuzhou Rockchip Electronics Co., Ltd.
+ 2026 Nicola Fiorillo <nicfio@gmail.com>
+License: GPL-2
+
+Files: src/gcti_bridge.c
+Copyright: 2026 gcti-camera contributors
+License: GPL-2
+
+License: GPL-2
  On Debian systems, the complete text of the GNU General Public License
  version 2 can be found in /usr/share/common-licenses/GPL-2.

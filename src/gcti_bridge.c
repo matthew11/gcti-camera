@@ -2,12 +2,13 @@
 /*
  * Board-specific Intel IPU6 sensor fwnode bridge for the CHUWI Hi10 Max.
  *
- * The in-tree ipu-bridge does not know the GCTI5035 ACPI HID.  Instead of
- * replacing the whole in-tree ipu-bridge module (which is kernel-version
- * dependent), this module creates the same kind of software-node graph for
- * the active board sensors, gated to the known DMI platform.
+ * The in-tree ipu-bridge does not know the GCTI5035/GCTI8034 ACPI HIDs.
+ * Instead of replacing the whole in-tree ipu-bridge module (which is
+ * kernel-version dependent), this module creates the same kind of
+ * software-node graph for the active board sensors, gated to the known DMI
+ * platform.
  *
- * It must be loaded before intel-ipu6 (and gc5035) probes; the package
+ * It must be loaded before intel-ipu6 (and gc5035/gc8034) probes; the package
  * installs modprobe softdeps for that.  If loaded after intel-ipu6 has
  * already probed the PCI device, it refuses with -EBUSY (a reboot is needed).
  */
@@ -47,6 +48,12 @@ static const struct gcti_sensor_config gcti_supported_sensors[] = {
 		.nr_link_freqs = 1,
 		.link_freqs = { 438000000 },
 	},
+	{
+		.hid = "GCTI8034",
+		.nr_link_freqs = 1,
+		/* 19.2 MHz MCLK * 14 = 268.8 MHz */
+		.link_freqs = { 268800000 },
+	},
 };
 
 static const struct ipu_property_names gcti_prop_names = {
@@ -84,7 +91,7 @@ static struct gcti_bridge_state gcti;
 
 static bool force;
 module_param(force, bool, 0444);
-MODULE_PARM_DESC(force, "Attach the GCTI5035 IPU6 fwnode graph on unsupported DMI systems");
+MODULE_PARM_DESC(force, "Attach the GCTI sensor IPU6 fwnode graph on unsupported DMI systems");
 
 static void gcti_init_swnode_names(struct ipu_sensor *sensor)
 {
@@ -419,5 +426,5 @@ module_init(gcti_bridge_init);
 module_exit(gcti_bridge_exit);
 
 MODULE_AUTHOR("gcti-camera contributors");
-MODULE_DESCRIPTION("Board-specific Intel IPU6 fwnode graph bridge for GCTI5035");
+MODULE_DESCRIPTION("Board-specific Intel IPU6 fwnode graph bridge for GCTI5035/GCTI8034");
 MODULE_LICENSE("GPL");

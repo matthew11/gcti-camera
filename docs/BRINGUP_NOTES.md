@@ -1,4 +1,4 @@
-# Camera bring-up notes — CHUWI Hi10 Max (Intel IPU6 + GC5035)
+# Camera bring-up notes — CHUWI Hi10 Max (Intel IPU6 + GC5035 + GC8034)
 
 > [!NOTE]
 > This document and the accompanying code were produced with the assistance
@@ -6,8 +6,8 @@
 > direction and hardware validation.
 
 This document records the full investigation, root causes, changes, verification
-and current state of getting the GC5035 camera working on this tablet under
-Linux. It is the design and bring-up reference for the portable,
+and current state of getting the GC5035 and GC8034 cameras working on this
+tablet under Linux. It is the design and bring-up reference for the portable,
 distro-independent `gcti-camera` package.
 
 ---
@@ -31,7 +31,7 @@ distro-independent `gcti-camera` package.
 | ACPI HID | Path | I2C bus / address | Sensor | Status |
 |---|---|---|---|---|
 | `GCTI5035:00` | `\_SB.PC00.LNK1` | i2c-4 (`i2c_designware.4`), `4-003f` | GalaxyCore GC5035, module ID `CJAK519` | Active (`_STA = 0x0f`), driver works |
-| `GCTI8034:00` | `\_SB.PC00.LNK0` | i2c-1 (`i2c_designware.1`) | GalaxyCore GC8034, module ID `gc8034` | Active, **no kernel driver** |
+| `GCTI8034:00` | `\_SB.PC00.LNK0` | i2c-1 (`i2c_designware.1`), `1-0037` | GalaxyCore GC8034, module ID `gc8034` | Active (`_STA = 0x0f`), driver `gc8034` added in 1.1 |
 | `OVTI01AS:00` | `\_SB.PC00.LNK2` | - | OV01A1S (alternate SKU) | Disabled (`_STA = 0`) |
 | `INT3474:00` | `\_SB.PC00.I2C4.CAM1` | - | OV2740 (alternate SKU) | Disabled (`_STA = 0`) |
 | `INT3472:01` | `\_SB.PC00.DSC0` | - | Power/clock control logic for GCTI8034 | Active |
@@ -218,7 +218,7 @@ correct after auto-exposure settles.
 
 File in kernel headers/build: in-tree `drivers/media/pci/intel/ipu-bridge.c`
 Reference patch against upstream Linux v7.0:
-`patches/ipu-bridge-add-gcti5035.patch` (not applied by the final package)
+`patches/ipu-bridge-add-gcti-sensors.patch` (not applied by the final package)
 
 ```diff
  static const struct ipu_sensor_config ipu_supported_sensors[] = {
@@ -442,6 +442,7 @@ Signing/install flow: `scripts/sign-file sha512 MOK.priv MOK.der module.ko`,
 ├── dkms.conf
 ├── src/
 │   ├── gc5035.c                    # fixed GC5035 sensor driver
+│   ├── gc8034.c                    # GC8034 sensor driver
 │   └── gcti_bridge.c               # board-scoped fwnode graph bridge
 ├── modprobe.d/
 │   └── gcti-camera.conf            # softdeps for load ordering
@@ -451,7 +452,9 @@ Signing/install flow: `scripts/sign-file sha512 MOK.priv MOK.der module.ko`,
 │   └── verify.sh
 ├── patches/
 │   ├── gc5035-standard-int3472-legacy-fallback.patch
-│   └── ipu-bridge-add-gcti5035.patch
+│   └── ipu-bridge-add-gcti-sensors.patch
+├── debian/
+│   └── ...
 └── docs/
     └── BRINGUP_NOTES.md            # this document
 ```
@@ -464,20 +467,21 @@ logs and sample images are intentionally not committed.
 
 ## 9. Known caveats / current state
 
-- GC5035 works. The second sensor (`GCTI8034` / GC8034) is not supported yet;
-  supporting it is out of scope for this first release.
+- GC5035 works. GC8034 support was added in `gcti-camera` 1.1 with
+  `src/gc8034.c` and the `GCTI8034` bridge entry; see section 13.
 - The local MOK key is installed and Secure Boot remains enabled; modules need
   signing. DKMS signs automatically using `/var/lib/shim-signed/mok/MOK.{priv,der}`
   when available; the direct-install fallback tries `scripts/sign-file` with the
   same MOK or `/var/lib/dkms/mok.*`.
-- The sensor clock is 19.2 MHz (`19200000` Hz) as reported by `SSDB`. The old
-  driver's register-table comments mention 24 MHz, but sensor ID, streaming and
-  capture work at 19.2 MHz on this board. Image quality can still be refined
-  with a GC5035-specific libcamera tuning/profile; libcamera currently warns
-  about missing rectangle controls, static properties and `gc5035.yaml`.
+- Both sensors run at 19.2 MHz (`19200000` Hz) as reported by `SSDB`. The old
+  GC5035 register-table comments mention 24 MHz and the GC8034 Rockchip BSP
+  tables were computed for 24 MHz, but sensor ID, streaming and capture work at
+  19.2 MHz on this board. Image quality can still be refined with libcamera
+  tuning/profiles; libcamera currently warns about missing rectangle controls
+  and has no `gc5035.yaml` / `gc8034.yaml` tuning file.
 - `gcti_bridge` is DMI-gated to the CHUWI Hi10 Max (`force=1` overrides for
-  experiments). It must load before `intel_ipu6` and `gc5035` via the installed
-  modprobe softdeps; a reboot is required after installation.
+  experiments). It must load before `intel_ipu6`, `gc5035` and `gc8034` via the
+  installed modprobe softdeps; a reboot is required after installation.
 - `gcti_bridge` pins its module refcount while its fwnode graph is referenced,
   so uninstall also requires a reboot.
 - Direct `/dev/video0` access (e.g. VLC) is not supported on IPU6; use
@@ -496,15 +500,24 @@ logs and sample images are intentionally not committed.
    `INT3472` systems (`_DEP`/`CLDB`/`_DSM` clock plus `pwren`/`pled` GPIOs and
    optional legacy supplies), and prefers the standard path when `avdd` is
    present.
-2. **`gcti_bridge.c` (board-scoped mini bridge)** creates the software-node
-   fwnode graph for the active board sensor(s) and attaches it before
-   `intel_ipu6` probes:
+2. **`gc8034.c` (sensor driver)** uses the mainline `INT3472` resources
+   (`avdd`/`dvdd`/`dovdd` supplies, clock, optional `reset` and `powerdown`
+   GPIOs) and a 4-lane CSI-2 endpoint with a 268.8 MHz link frequency
+   (`19.2 MHz × 14`). It is imported from the upstream-targeted GC8034 driver
+   by Nicola Fiorillo (GPL-2.0; register tables from the Rockchip BSP) and
+   includes V4L2 CCI, exposure/gain/crop controls, runtime PM and system
+   suspend/resume. The source has a small `LINUX_VERSION_CODE` guard for the
+   V4L2 `get_selection()` signature change in Linux 7.4.
+3. **`gcti_bridge.c` (board-scoped mini bridge)** creates the software-node
+   fwnode graphs for the active board sensors (`GCTI5035` at 438 MHz and
+   `GCTI8034` at 268.8 MHz) and attaches them before `intel_ipu6` probes:
    - DMI-gated to the CHUWI Hi10 Max; `force=1` allows experiments elsewhere;
    - uses the kernel's `software_node` / fwnode graph APIs and the exported
      `ipu_bridge_parse_ssdb()` helper from the in-tree `ipu-bridge` module;
    - does not replace `ipu-bridge.ko`, so it avoids losing distro/kernel
      `ipu-bridge` updates or other sensor support;
-   - supports multiple sensors in one graph if the config table is extended.
+   - supports both sensors in one fwnode graph; lanes, link, clock speed,
+     rotation and orientation come from each sensor's ACPI `SSDB`.
    Why not add the sensor endpoint after `intel-ipu6` probes? In v7.0,
    `intel-ipu6` probe calls `ipu_bridge_init()` before creating the ISYS
    auxiliary device, and ISYS then parses the IPU6 fwnode graph once and
@@ -512,7 +525,7 @@ logs and sample images are intentionally not committed.
    Adding endpoints later would require mutating a registered software-node
    graph (no public API) and rebinding ISYS to rerun notifier setup — fragile
    and not viable.
-3. **Packaging** is distro-independent: `Makefile`, `dkms.conf`,
+4. **Packaging** is distro-independent: `Makefile`, `dkms.conf`,
    `modprobe.d` softdeps and `scripts/install.sh` / `uninstall.sh`. The
    installer prefers DKMS, falls back to a direct out-of-tree build, signs
    modules when a MOK key is available, installs modprobe softdeps and runs
@@ -522,24 +535,27 @@ logs and sample images are intentionally not committed.
 
 ## 11. Implementation and verification
 
-The final package is `gcti-camera/1.0` (DKMS) and installs:
+The current package is `gcti-camera/1.1` (DKMS) and installs:
 
-- `gc5035.ko.zst` and `gcti_bridge.ko.zst` under
+- `gc5035.ko.zst`, `gc8034.ko.zst` and `gcti_bridge.ko.zst` under
   `/lib/modules/<kver>/updates/dkms/`, signed with the local MOK key;
-- `/etc/modprobe.d/gcti-camera.conf` with:
+- `/etc/modprobe.d/gcti-camera.conf` (or `/usr/lib/modprobe.d/` from the
+  `.deb`) with:
   ```text
   softdep intel_ipu6 pre: gcti_bridge
   softdep intel_ipu6_isys pre: gcti_bridge
   softdep gc5035 pre: gcti_bridge
+  softdep gc8034 pre: gcti_bridge
   ```
 
 The in-tree `ipu-bridge` module is not overridden; `gcti_bridge` depends on it
 for `ipu_bridge_parse_ssdb()`.
 
-Expected boot log:
+Expected boot log (GC8034 link/rotation values come from its SSDB):
 
 ```text
 gcti_bridge: attached GCTI5035:00 (link=2 lanes=2 mclk=19200000 rotation=0 orientation=0)
+gcti_bridge: attached GCTI8034:00 (link=1 lanes=4 mclk=19200000 rotation=0 orientation=1)
 gc5035 i2c-GCTI5035:00: using mainline INT3472 resources (avdd + mclk)
 gc5035 i2c-GCTI5035:00: mclk rate is 19200000 Hz
 intel-ipu6 0000:00:05.0: IPU6-v3[462e] hardware version 5
@@ -549,27 +565,28 @@ No `Found supported sensor` / `Connected N cameras` line is expected from the
 in-tree bridge because `gcti_bridge` provides the graph before `intel_ipu6`
 probes.
 
-Verification results:
+Verification results (GC5035):
 
 - `gc5035 4-003f` sensor subdevice appears under `/sys/class/video4linux/`;
 - `wpctl status` shows `gc5035 [libcamera]` as Video source;
 - `libcamerasrc` capture produced 2560x1600 frames (first frame can be black
   while auto-exposure settles; later frames valid);
 - `pipewiresrc` capture works (640x480, 5 frames);
-- `scripts/verify.sh` checks module paths/load state, subdevice, recent kernel
-  log and PipeWire visibility; `scripts/verify.sh --capture` runs a short
-  libcamerasrc capture test.
+- `scripts/verify.sh` checks module paths/load state, both subdevices, recent
+  kernel log and PipeWire visibility; `scripts/verify.sh --capture` runs a
+  short libcamerasrc capture test per camera.
 
 ---
 
-## 12. Final minimal dependency state (verified after reboot)
+## 12. Final minimal dependency state (verified after reboot for 1.0)
 
 The following unnecessary layers were removed and the camera still works:
 
 - the manual `ipu6-drivers/0.0.0` DKMS (`/usr/src/ipu6-drivers-0.0.0`,
   `/var/lib/dkms/ipu6-drivers`) is gone;
-- `/lib/modules/<kver>/updates/dkms/` contains only `gc5035.ko.zst` and
-  `gcti_bridge.ko.zst` from `gcti-camera/1.0`;
+- `/lib/modules/<kver>/updates/dkms/` contains only `gc5035.ko.zst`,
+  `gc8034.ko.zst` and `gcti_bridge.ko.zst` from `gcti-camera/1.1` after the
+  1.1 upgrade (1.0 had the first two without `gc8034`);
 - all Ubuntu `ipu6` extra packages are removed (`dpkg -l` shows no ipu6
   packages);
 - `intel-ipu6-psys` is absent (`modinfo -n intel_ipu6_psys` -> not found) and
@@ -581,14 +598,98 @@ Minimal working stack:
 | Layer | Provider |
 |---|---|
 | `intel-ipu6`, `intel-ipu6-isys`, `ipu-bridge` | base kernel `linux-modules-<kver>` package |
-| `gc5035`, `gcti_bridge` | `gcti-camera/1.0` DKMS package |
+| `gc5035`, `gc8034`, `gcti_bridge` | `gcti-camera/1.1` DKMS package |
 | libcamera / PipeWire / WirePlumber | distro userspace packages; desktop user in `video` group |
 
 `modinfo -n` confirmed: `intel_ipu6`, `intel_ipu6_isys` and `ipu_bridge` come
-from `/lib/modules/.../kernel/drivers/media/pci/intel/...`; `gc5035` and
-`gcti_bridge` come from `/lib/modules/.../updates/dkms/`; `intel_ipu6_psys`
-is not found.
+from `/lib/modules/.../kernel/drivers/media/pci/intel/...`; `gc5035`,
+`gc8034` and `gcti_bridge` come from `/lib/modules/.../updates/dkms/`;
+`intel_ipu6_psys` is not found.
 
 Naming: `gcti-camera` is the DKMS package name; `GCTI` is the ACPI HID prefix
 for GalaxyCore camera devices on this platform. The kernel modules are named
-`gc5035` (sensor driver) and `gcti_bridge` (mini bridge).
+`gc5035` and `gc8034` (sensor drivers) and `gcti_bridge` (mini bridge).
+
+---
+
+## 13. GC8034 support added in 1.1 (December 2026)
+
+### What changed around the GC8034
+
+The second camera (`GCTI8034:00` / GC8034) was initially left out of scope.
+By August-October 2026 community work produced working out-of-tree GC8034
+drivers:
+
+- `nic-fio/chuwi-hi10x1-cameras`: upstream-targeted GC5035/GC8034 driver
+  patches for `linux-media`, register tables from the Rockchip BSP, derived
+  link frequency and suspend/resume handling.
+- `4WaYDp/chuwi-hi10x1-camera-drivers`: a Windows-driver-derived port and a
+  full `ipu-bridge` module replacement, less clean and tied to a kernel copy.
+- A report on `intel/ipu6-drivers#341` confirmed GC8034 working on a CHUWI
+  Hi10 Max N100 (`8086:462e`): I2C address `0x37`, 4 lanes, 19.2 MHz MCLK,
+  chip ID `0x8044`, link frequency 268.8 MHz (`19.2 × 14`), only power-enable
+  wired, optional VCM `dw9714` at `0x0c`.
+
+Upstream status at the end of 2026: the `GCTI5035` and `GCTI8034` entries have
+landed in mainline `ipu-bridge.c` (Linux 7.4 development tree), but the
+GC5035/GC8034 sensor drivers are not merged in mainline yet. This package
+therefore still provides `src/gc8034.c` and the board-scoped bridge.
+
+### Driver and bridge integration
+
+- `src/gc8034.c`: imported from the upstream-targeted driver by Nicola
+  Fiorillo (`nic-fio/chuwi-hi10x1-cameras`, 2026-12-06 series including the
+  crop-support patch), GPL-2.0; register tables from the Rockchip BSP
+  (copyright Fuzhou Rockchip Electronics Co., Ltd.). Compatibility guards
+  were added for the V4L2 `get_selection()`/`set_fmt()`/`set_selection()`
+  `client_info` parameter introduced in Linux 7.4.
+  On the first 1.1 boot the GC8034 probed (`v4l-subdev5: gc8034 1-0037`) and
+  the bridge attached `GCTI8034:00 (link=1 lanes=4 mclk=19200000 rotation=0
+  orientation=1)`, but libcamera failed with `Unable to set format on pad
+  0/0: Inappropriate ioctl for device` because the base driver patch omitted
+  `.set_fmt`. The crop-support patch supplies `set_fmt`/`set_selection`.
+  After rebuilding/reinstalling and rebooting, verified on 2026-12-22:
+  both `gc5035` and `gc8034` subdevices enumerate, PipeWire lists both
+  cameras, and `scripts/verify.sh --capture` captures 5 frames from each via
+  `libcamerasrc`. libcamera names the rear camera "Internal back camera"
+  (camera ID `\_SB_.PC00.LNK0`); the script resolves the camera ID from the
+  ACPI path instead of the model name.
+- Driver parameters: chip ID `0x8044`, 4 CSI-2 lanes, 268.8 MHz link
+  frequency, 3264x2448 RAW10 output, 19.2 MHz external clock, supplies
+  `dovdd`/`dvdd`/`avdd` (mainline INT3472 provides the real `avdd`, the other
+  names resolve to dummy supplies), optional `reset`/`powerdown` GPIOs.
+- `src/gcti_bridge.c`: added a `GCTI8034` config entry with one link frequency
+  (`268800000`); `ipu_bridge_parse_ssdb()` fills lanes, link, MCLK, rotation
+  and orientation. Both sensor graphs are attached before `intel_ipu6` probes.
+- `modprobe.d/gcti-camera.conf`: added `softdep gc8034 pre: gcti_bridge` so
+  the GC8034 driver never probes before its endpoint exists.
+- `Makefile`, `dkms.conf`, `.deb` packaging, version `1.1`, and
+  `scripts/verify.sh` updated for all three modules and both sensors.
+
+### Verification checklist for 1.1
+
+After installing 1.1 and rebooting:
+
+```sh
+sh scripts/verify.sh --capture
+journalctl -k -b | grep -E 'gcti_bridge|gc5035|gc8034'
+wpctl status
+cam -l
+```
+
+Look for both `gcti_bridge: attached GCTI5035:00 ...` and
+`gcti_bridge: attached GCTI8034:00 ...`, the `gc5035`/`gc8034` V4L2
+subdevices and both PipeWire sources. If GC8034 fails to probe, check the
+`gcti_bridge` attachment line, the SSDB lane count and link frequency, and
+whether `gc8034` attempted to probe before the bridge (a reboot after
+installing 1.1 is required).
+
+### Optional follow-up
+
+- The `dw9714` VCM at `0x0c` is not automatically bound; autofocus can be
+  added later if needed.
+- libcamera tuning/helper for GC8034 (black level and analogue gain curve)
+  from the `nic-fio` project can be adapted for better image quality, but
+  capture works with the simple uncalibrated IPA.
+- Suspend/resume behavior is implemented in `src/gc8034.c`; test system
+  suspend on the tablet.
