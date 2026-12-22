@@ -23,3 +23,16 @@ modules.order
 *.log
 *.jpg
 *.png
+
+# Debian packaging outputs
+debian/.debhelper/
+debian/files
+debian/*.substvars
+debian/*.debhelper.log
+debian/*.debhelper
+debian/gcti-camera-dkms/
+dist/
+*.deb
+*.changes
+*.buildinfo
+*.dsc

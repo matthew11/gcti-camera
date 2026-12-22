@@ -94,6 +94,48 @@ required. The working setup is:
 
 ## Installation
 
+### Debian / Ubuntu `.deb` (convenience package)
+
+Each `v*` tag release builds `gcti-camera-dkms_1.0_all.deb` in a fresh
+`debian:trixie-slim` container through GitHub Actions. The package is
+smoke-tested (install, verify files and DKMS registration, remove) in that
+container and attached to the GitHub Release together with `SHA256SUMS`.
+Download the `.deb` from the Releases page and install it with:
+
+```sh
+sudo apt install ./gcti-camera-dkms_1.0_all.deb
+sudo reboot
+```
+
+The package installs the same DKMS source tree under
+`/usr/src/gcti-camera-1.0/` and the modprobe softdeps to
+`/usr/lib/modprobe.d/gcti-camera.conf`. Its post-install script registers
+`gcti-camera/1.0` with DKMS and, if kernel headers for the running kernel are
+present, builds and installs the modules immediately. Keep the kernel headers
+installed so DKMS can rebuild the modules automatically after kernel updates.
+If headers were missing during install, install them and run:
+
+```sh
+sudo dkms autoinstall
+```
+
+To remove the package:
+
+```sh
+sudo apt remove gcti-camera-dkms
+sudo reboot
+```
+
+To build the `.deb` locally on Debian/Ubuntu:
+
+```sh
+sudo apt install build-essential debhelper dpkg-dev
+dpkg-buildpackage -us -uc -b
+# resulting package: ../gcti-camera-dkms_1.0_all.deb
+```
+
+### Script installer
+
 ```sh
 sudo sh scripts/install.sh
 sudo reboot
@@ -166,12 +208,28 @@ graph.
 ├── patches/
 │   ├── gc5035-standard-int3472-legacy-fallback.patch
 │   └── ipu-bridge-add-gcti5035.patch
+├── debian/
+│   ├── control
+│   ├── changelog
+│   ├── copyright
+│   ├── rules
+│   ├── source/format
+│   ├── gcti-camera-dkms.install
+│   ├── gcti-camera-dkms.postinst
+│   └── gcti-camera-dkms.prerm
+├── .github/
+│   └── workflows/
+│       └── deb-release.yml
 └── docs/
     └── BRINGUP_NOTES.md
 ```
 
 `docs/BRINGUP_NOTES.md` contains the full hardware investigation, root causes,
 ACPI/GPIO/clock details, debugging trail and verification results.
+
+`.github/workflows/deb-release.yml` builds and smoke-tests the `.deb` in a
+`debian:trixie-slim` container on pushes and pull requests; for `v*` tags it
+also creates a GitHub Release with the `.deb` and its checksum.
 
 ## Known notes and limitations
 
@@ -182,7 +240,8 @@ ACPI/GPIO/clock details, debugging trail and verification results.
   `gc5035.yaml` tuning file; capture works with the simple uncalibrated IPA.
 - `gcti_bridge` is DMI-gated and intentionally board-scoped. Do not load it on
   unrelated systems unless testing with `force=1`.
-- Kernel updates require a rebuild through DKMS (installed by `install.sh`).
+- Kernel updates require a rebuild through DKMS (handled by `install.sh` or
+  the `gcti-camera-dkms` `.deb`, provided kernel headers are installed).
 
 ## License and credits
 

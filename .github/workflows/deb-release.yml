@@ -1,0 +1,69 @@
+name: Build and release .deb
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  deb:
+    runs-on: ubuntu-latest
+    container: debian:trixie-slim
+    steps:
+      - name: Install git and build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates git build-essential debhelper dpkg-dev fakeroot \
+            lintian dkms kmod
+
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Build .deb
+        run: |
+          set -eux
+          dpkg-buildpackage -us -uc -b
+          mkdir -p dist
+          mv ../gcti-camera-dkms_*.deb dist/
+          mv ../gcti-camera_*.changes dist/
+          mv ../gcti-camera_*.buildinfo dist/
+          (cd dist && sha256sum gcti-camera-dkms_*.deb > SHA256SUMS)
+
+      - name: Lint .deb (informational)
+        run: lintian --tag-display-limit 0 dist/gcti-camera-dkms_*.deb || true
+
+      - name: Smoke test .deb installation and removal
+        run: |
+          set -eux
+          apt-get install -y --no-install-recommends ./dist/gcti-camera-dkms_*.deb
+          test -f /usr/src/gcti-camera-1.0/Makefile
+          test -f /usr/src/gcti-camera-1.0/dkms.conf
+          test -f /usr/src/gcti-camera-1.0/src/gc5035.c
+          test -f /usr/src/gcti-camera-1.0/src/gcti_bridge.c
+          test -f /usr/lib/modprobe.d/gcti-camera.conf
+          dkms status -m gcti-camera -v 1.0 | grep -q 'gcti-camera/1.0'
+          dpkg -r gcti-camera-dkms
+          test ! -e /usr/src/gcti-camera-1.0
+          test ! -e /usr/lib/modprobe.d/gcti-camera.conf
+          ! dkms status -m gcti-camera -v 1.0 2>/dev/null | grep -q 'gcti-camera/1.0'
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gcti-camera-dkms-${{ github.sha }}
+          path: dist/
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/gcti-camera-dkms_*.deb
+            dist/SHA256SUMS
+          generate_release_notes: true
